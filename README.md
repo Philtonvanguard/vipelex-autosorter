@@ -55,3 +55,7 @@ The packaged exe accepts the same `--selftest` flag.
 ## Status
 
 Working and in daily use. Planned: code signing for the Windows build, and macOS and Linux packages.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
