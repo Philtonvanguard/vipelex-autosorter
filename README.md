@@ -1,6 +1,6 @@
 # AutoSorter
 
-A private file organizer. Windows build included; the source runs anywhere Python and tkinter do. Point it at a messy folder (Downloads, Desktop, an old drive), preview the plan, then sort everything into clean folders with readable names. Nothing leaves your computer unless you connect your own AI model.
+A private file organizer. The Windows app is a [free download](https://blog.vipelex.com/projects/#autosorter); the source here runs anywhere Python and tkinter do. Point it at a messy folder (Downloads, Desktop, an old drive), preview the plan, then sort everything into clean folders with readable names. Nothing leaves your computer unless you connect your own AI model.
 
 Built by Vipelex LLC. Free to download at [blog.vipelex.com/projects](https://blog.vipelex.com/projects/).
 
@@ -34,11 +34,13 @@ python autosorter.py
 
 ## Use your own AI model (optional)
 
-1. Install [Ollama](https://ollama.com) and run `ollama pull llama3.2`.
-2. In AutoSorter, tick "Use my own AI model for names".
-3. Leave the address as `http://localhost:11434/v1` and the model as `llama3.2`, or point it at LM Studio (`http://localhost:1234/v1`).
+1. Install [Ollama](https://ollama.com) and run `ollama pull llama3.2`, or start the server in LM Studio, Jan or llama.cpp.
+2. In AutoSorter, press **Find my model**. It looks at the address in the box, then at the usual local ports, and fills in the address and a model you already have.
+3. Press Preview.
 
-No API key is needed for a model on your own computer.
+No API key is needed for a model on your own computer. If you do type a key, it goes only to the address it was typed for. Changing the address clears it, it is never saved to disk, and AutoSorter never reads keys from your environment, so a cloud key you use elsewhere cannot get in the way.
+
+If the model cannot be reached, AutoSorter says so and names files with its built-in rules.
 
 ## Check and build
 

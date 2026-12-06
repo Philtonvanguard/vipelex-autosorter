@@ -5,7 +5,7 @@ Nothing leaves the computer unless you point it at an AI model yourself.
     python autosorter.py --selftest  run the safety check
 """
 import hashlib, html, json, os, queue, re, stat, string, subprocess, sys, tempfile, threading
-import urllib.request, webbrowser, zipfile
+import urllib.error, urllib.request, webbrowser, zipfile
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlparse
@@ -193,21 +193,112 @@ def find_dupes(files):
     return dupes
 
 
+# ---------- your own AI model ----------
+
+# Where Ollama, LM Studio, Jan and llama.cpp listen by default.
+LOCAL_SERVERS = [f"http://127.0.0.1:{port}/v1" for port in (11434, 1234, 1337, 8080)]
+
+
+def ai_base(url):
+    """The address with or without http:// and /v1, as people type it."""
+    u = url.strip().rstrip("/").removesuffix("/chat/completions")
+    if u and "://" not in u:
+        u = "http://" + u
+    return u + "/v1" if u and not urlparse(u).path.strip("/") else u
+
+
+def is_local(url):
+    return urlparse(ai_base(url)).hostname in ("localhost", "127.0.0.1", "::1")
+
+
+def ai_http(cfg, path, body=None, timeout=180):
+    base = ai_base(cfg["url"])
+    headers = {"Content-Type": "application/json"}
+    if cfg.get("key"):  # only the key typed for this address; nothing is read from the environment
+        headers["Authorization"] = "Bearer " + cfg["key"]
+    # A system proxy or VPN must not catch calls to this computer.
+    opener = urllib.request.build_opener(*([urllib.request.ProxyHandler({})] if is_local(base) else []))
+    # Windows tries IPv6 first for "localhost" and loses 2 seconds per call when the server is IPv4 only.
+    bases = [base.replace("//localhost", "//127.0.0.1", 1), base] if "//localhost" in base else [base]
+    for i, b in enumerate(bases):
+        try:
+            req = urllib.request.Request(b + path, json.dumps(body).encode() if body else None, headers)
+            with opener.open(req, timeout=timeout) as r:
+                return json.load(r)
+        except urllib.error.HTTPError as e:
+            if e.code in (401, 403):
+                raise RuntimeError(f"{base} wants a different key, or none") from None
+            raise RuntimeError(f"{base} answered {e.code}: {e.read(300).decode('utf-8', 'ignore').strip()}") from None
+        except urllib.error.URLError as e:
+            if i == len(bases) - 1:
+                raise RuntimeError(f"nothing answers at {base} ({e.reason})") from None
+
+
+def list_models(cfg, timeout=5):
+    data = ai_http(cfg, "/models", timeout=timeout)
+    ids = [m.get("id") or m.get("name") for m in data.get("data") or data.get("models") or []]
+    return [m for m in ids if m and not re.search(r"embed|rerank|whisper", m, re.I)]  # those cannot chat
+
+
+def connect_ai(cfg):
+    """Returns (working settings, models offered). On this computer it finds the server and model by itself.
+
+    The key is only ever sent to the address it was typed for, never to the other local ports."""
+    want = cfg["model"].strip()
+    if not is_local(cfg["url"]):
+        try:
+            models = list_models(cfg, 15)
+        except Exception:
+            if not want:
+                raise
+            models = []  # some hosted servers do not list their models
+        if not want and len(models) != 1:
+            raise RuntimeError("pick a model for that address first")
+        return {**cfg, "model": want or models[0]}, models
+    problem = None
+    for c in [cfg] + [{"url": u, "key": ""} for u in LOCAL_SERVERS if u != ai_base(cfg["url"]).replace("localhost", "127.0.0.1")]:
+        try:
+            models = list_models(c, 5 if c is cfg else 1)
+        except Exception as e:
+            problem = problem or e
+            continue
+        if models:
+            match = [m for m in models if m == want or m == want + ":latest"]
+            return {**c, "model": (match or models)[0]}, models
+        problem = problem or RuntimeError(f"{c['url']} has no models yet. For Ollama run: ollama pull llama3.2")
+    raise problem
+
+
 def ask_ai(cfg, name, text):
     """Any OpenAI-compatible endpoint: Ollama, LM Studio, llama.cpp, Jan, or a hosted API."""
     prompt = ("Suggest a short, descriptive file name (2 to 6 words) for this file based on its content. "
               "Reply with only the name: no extension, no date, no quotes.\n\n"
               f"Current name: {name}\n\nContent:\n{text}")
-    body = json.dumps({"model": cfg["model"], "temperature": 0.2,
-                       "messages": [{"role": "user", "content": prompt}]}).encode()
-    headers = {"Content-Type": "application/json"}
-    if cfg.get("key"):
-        headers["Authorization"] = "Bearer " + cfg["key"]
-    req = urllib.request.Request(cfg["url"].rstrip("/") + "/chat/completions", body, headers)
-    with urllib.request.urlopen(req, timeout=90) as r:
-        reply = json.load(r)["choices"][0]["message"]["content"]
+    data = ai_http(cfg, "/chat/completions", {"model": cfg["model"], "temperature": 0.2,
+                                              "messages": [{"role": "user", "content": prompt}]})
+    reply = data["choices"][0]["message"]["content"] or ""
     reply = re.sub(r"<think>.*?</think>", "", reply, flags=re.S).strip()  # reasoning models
     return reply.splitlines()[0][:80] if reply else None
+
+
+# The AI address and model are remembered between runs. The key never is.
+SETTINGS = Path(os.environ.get("LOCALAPPDATA") or Path.home() / ".config") / "AutoSorter" / "settings.json"
+
+
+def load_settings():
+    try:
+        data = json.loads(SETTINGS.read_text("utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_settings(data):
+    try:
+        SETTINGS.parent.mkdir(parents=True, exist_ok=True)
+        SETTINGS.write_text(json.dumps(data), "utf-8")
+    except OSError:
+        pass  # not worth stopping a sort for
 
 
 # ---------- plan, apply, undo ----------
@@ -237,7 +328,13 @@ def build_plan(root, opts, post=lambda it: None, say=lambda s: None):
         found.append((p, st, skip_reason(p, st)))
     say(f"Found {len(found)} files. Checking for duplicates...")
     dupes = find_dupes([(p, st) for p, st, why in found if not why]) if opts["dupes"] else {}
-    ai, items, taken = opts.get("ai"), [], set()
+    ai, ai_problem, items, taken = opts["rename"] and opts.get("ai"), "", [], set()
+    if ai:
+        say("Connecting to your AI model...")
+        try:
+            ai, _ = connect_ai(ai)
+        except Exception as e:
+            ai, ai_problem = None, str(e)
     for i, (p, st, why) in enumerate(found):
         it = {"src": p, "size": st.st_size, "cat": "", "dest": None, "status": "ready", "note": ""}
         if why:
@@ -246,15 +343,15 @@ def build_plan(root, opts, post=lambda it: None, say=lambda s: None):
             cat = categorize(p)
             date = name_date(p.stem) or datetime.fromtimestamp(min(st.st_mtime, st.st_ctime))
             ai_text = None
-            if ai and opts["rename"]:
+            if ai:
                 text = read_text(p)
                 if text:
-                    say(f"Asking your AI model about {p.name} ({i + 1} of {len(found)})")
+                    say(f"Asking {ai['model']} about {p.name} ({i + 1} of {len(found)})")
                     try:
                         ai_text = ask_ai(ai, p.name, text)
                     except Exception as e:
-                        ai = None  # stop asking; built-in rules take over
-                        it["note"] = f"AI model unreachable, using built-in rules ({e})"
+                        ai, ai_problem = None, str(e)  # stop asking; built-in rules take over
+                        it["note"] = f"AI model stopped answering, using built-in rules ({e})"
             name = smart_name(p, cat, date, opts["date"], ai_text) if opts["rename"] else p.name
             if p in dupes:
                 cat, it["note"] = "Duplicates", f"same content as {dupes[p].name}"
@@ -265,7 +362,8 @@ def build_plan(root, opts, post=lambda it: None, say=lambda s: None):
         items.append(it)
         post(it)
     ready = sum(it["status"] == "ready" for it in items)
-    say(f"{ready} files ready, {len(items) - ready} protected. Review the list, then press Apply.")
+    say(f"{ready} files ready, {len(items) - ready} protected. Review the list, then press Apply."
+        + (f" AI names are off: {ai_problem}." if ai_problem else ""))
     return items
 
 
@@ -476,10 +574,52 @@ def run_app():
     row2 = ttk.Frame(sort_tab)
     row2.pack(fill="x", pady=6)
     ttk.Checkbutton(row2, text="Use my own AI model for names", variable=opts["ai"]).pack(side="left")
-    ai_url, ai_model, ai_key = tk.StringVar(value="http://localhost:11434/v1"), tk.StringVar(value="llama3.2"), tk.StringVar()
-    for text, var, width, show in [("Address", ai_url, 30, ""), ("Model", ai_model, 18, ""), ("Key (optional)", ai_key, 14, "*")]:
-        ttk.Label(row2, text=text).pack(side="left", padx=(14, 4))
-        ttk.Entry(row2, textvariable=var, width=width, show=show).pack(side="left")
+    saved = load_settings()
+    opts["ai"].set(bool(saved.get("ai")))
+    ai_url = tk.StringVar(value=saved.get("url") or "http://localhost:11434")
+    ai_model, ai_key = tk.StringVar(value=saved.get("model", "")), tk.StringVar()
+    ttk.Label(row2, text="Address").pack(side="left", padx=(14, 4))
+    url_box = ttk.Entry(row2, textvariable=ai_url, width=26)
+    url_box.pack(side="left")
+    ttk.Label(row2, text="Model").pack(side="left", padx=(14, 4))
+    model_box = ttk.Combobox(row2, textvariable=ai_model, width=20)
+    model_box.pack(side="left")
+    ttk.Button(row2, text="Find my model", command=lambda: find_model()).pack(side="left", padx=(6, 0))
+    ttk.Label(row2, text="Key (only if asked)").pack(side="left", padx=(14, 4))
+    ttk.Entry(row2, textvariable=ai_key, width=12, show="*").pack(side="left")
+    key_for = [ai_base(ai_url.get())]
+
+    def address_changed(_e=None):
+        """A key belongs to one server. Pointing at another one clears it."""
+        if ai_base(ai_url.get()) != key_for[0]:
+            key_for[0] = ai_base(ai_url.get())
+            model_box["values"] = ()
+            if ai_key.get():
+                ai_key.set("")
+                status.set("The AI address changed, so the old key was cleared.")
+    url_box.bind("<FocusOut>", address_changed)
+
+    def ai_settings():
+        """The AI boxes as settings, or None when the person backs out."""
+        address_changed()
+        url = ai_base(ai_url.get())
+        u = urlparse(url)
+        if u.scheme not in ("http", "https") or not u.hostname:
+            messagebox.showerror(APP, "The AI address should look like http://localhost:11434")
+            return None
+        return {"url": url, "model": ai_model.get().strip(), "key": ai_key.get().strip()}
+
+    def find_model():
+        cfg = None if busy() else ai_settings()
+        if cfg:
+            status.set("Looking for your model...")
+
+            def job():
+                try:
+                    q.put(("ai", connect_ai(cfg)))
+                except Exception as e:
+                    q.put(("status", f"No model found: {e}. Start Ollama or LM Studio, then try again."))
+            run_bg(job)
     row3 = ttk.Frame(sort_tab)
     row3.pack(fill="x")
     filt = tk.StringVar()
@@ -515,15 +655,12 @@ def run_app():
         o = {k: var.get() for k, var in opts.items()}
         o["ai"] = None
         if opts["ai"].get():
-            url = ai_url.get().strip()
-            u = urlparse(url)
-            if u.scheme not in ("http", "https") or not u.hostname:
-                return messagebox.showerror(APP, "The AI address should look like http://localhost:11434/v1")
-            if u.hostname not in ("localhost", "127.0.0.1", "::1") and not messagebox.askyesno(
-                    APP, f"{u.hostname} is not on this computer.\n"
+            o["ai"] = ai_settings()
+            if not o["ai"] or not is_local(o["ai"]["url"]) and not messagebox.askyesno(
+                    APP, f"{urlparse(o['ai']['url']).hostname} is not on this computer.\n"
                          "The start of each text file will be sent there to get a name. Continue?"):
                 return
-            o["ai"] = {"url": url, "model": ai_model.get().strip(), "key": ai_key.get().strip()}
+        save_settings({"ai": opts["ai"].get(), "url": ai_url.get().strip(), "model": ai_model.get().strip()})
         state["items"], state["root"] = [], r
         refresh()
         status.set("Scanning...")
@@ -625,6 +762,15 @@ def run_app():
                     stree.insert("", "end", iid=str(len(hits) - 1), values=val[1])
                 elif kind == "status":
                     status.set(val)
+                elif kind == "ai":
+                    cfg, models = val
+                    if cfg["url"] != ai_base(ai_url.get()):
+                        ai_url.set(cfg["url"])
+                        address_changed()
+                    model_box["values"] = models
+                    ai_model.set(cfg["model"])
+                    opts["ai"].set(True)
+                    status.set(f"Connected to {cfg['url']}. Using {cfg['model']}. Pick another in the Model list if you like.")
                 else:
                     state["busy"] = False
         except queue.Empty:
@@ -635,7 +781,53 @@ def run_app():
     win.mainloop()
 
 
+def ai_selftest():
+    """A stand-in model server: the address, model and key rules, with no real model needed."""
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    seen = []
+
+    class Fake(BaseHTTPRequestHandler):
+        def reply(self, data):
+            seen.append((self.path, self.headers.get("Authorization")))
+            ok = self.path.startswith("/v1/")
+            self.send_response(200 if ok else 404)
+            self.end_headers()
+            self.wfile.write(json.dumps(data if ok else {}).encode())
+
+        def do_GET(self):
+            self.reply({"data": [{"id": "nomic-embed-text"}, {"id": "my-model:latest"}, {"id": "other"}]})
+
+        def do_POST(self):
+            asked = json.loads(self.rfile.read(int(self.headers["Content-Length"])))["model"]
+            self.reply({"choices": [{"message": {"content": f"<think>hm</think>Named By {asked}"}}]})
+
+        def log_message(self, *_):
+            pass
+
+    global LOCAL_SERVERS
+    srv, real = HTTPServer(("127.0.0.1", 0), Fake), LOCAL_SERVERS
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    here = f"127.0.0.1:{srv.server_port}"
+    try:
+        LOCAL_SERVERS = []
+        assert ai_base("localhost:11434") == ai_base("http://localhost:11434/v1/") == "http://localhost:11434/v1"
+        assert ai_base("https://api.groq.com/openai/v1") == "https://api.groq.com/openai/v1"
+        assert connect_ai({"url": here, "model": "", "key": ""})[0]["model"] == "my-model:latest"  # skips embeddings
+        assert connect_ai({"url": here, "model": "my-model", "key": ""})[0]["model"] == "my-model:latest"
+        assert connect_ai({"url": here, "model": "other", "key": ""})[0]["model"] == "other"
+        assert all(auth is None for _, auth in seen), seen  # no key typed, none sent
+        assert ask_ai({"url": here, "model": "other", "key": "k1"}, "a.txt", "text") == "Named By other"
+        assert seen[-1] == ("/v1/chat/completions", "Bearer k1"), seen[-1]
+        LOCAL_SERVERS = [f"http://{here}/v1"]  # the typed address is dead: the fallback works and gets no key
+        found, _ = connect_ai({"url": "http://127.0.0.1:9", "model": "", "key": "secret"})
+        assert found["url"] == LOCAL_SERVERS[0] and found["key"] == "" and seen[-1][1] is None, (found, seen[-1])
+    finally:
+        LOCAL_SERVERS = real
+        srv.shutdown()
+
+
 def selftest():
+    ai_selftest()
     with tempfile.TemporaryDirectory() as d:
         r = Path(d).resolve()
         files = {"IMG_20240105_123456.jpg": b"photo", "invoice_acme (1).pdf": b"inv", "my-trip-notes.md": b"notes",
